@@ -1,0 +1,67 @@
+# Every push to main and every pull request: build and smoke-test.
+# Pushing a tag such as v2.0.0: also publish RotateMac.exe in a GitHub release.
+name: Build
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $extra = @()
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            if ($env:GITHUB_REF_NAME -notmatch '^v(\d+\.\d+\.\d+)$') { throw "Tag '$env:GITHUB_REF_NAME' must look like v1.2.3" }
+            $extra = @("-p:Version=$($Matches[1])")
+          }
+          dotnet build RotateMac.csproj -c Release @extra
+
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          $files = @(Get-ChildItem bin/Release/net48 -Recurse -File)
+          if ($files.Count -ne 1) { throw "Expected only RotateMac.exe, got: $($files.Name -join ', ')" }
+          $p = Start-Process ./RotateMac.exe -ArgumentList '/help' -PassThru -Wait -RedirectStandardOutput help.txt
+          if ($p.ExitCode -ne 0 -or -not (Select-String -Path help.txt -Pattern 'RotateMac status' -Quiet)) { throw "/help failed (exit $($p.ExitCode))" }
+          "Version $((Get-Item RotateMac.exe).VersionInfo.FileVersion)"
+          "$((Get-FileHash RotateMac.exe -Algorithm SHA256).Hash.ToLower())  RotateMac.exe`n" | Set-Content RotateMac.exe.sha256 -NoNewline
+          Get-Content RotateMac.exe.sha256
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: RotateMac
+          path: |
+            RotateMac.exe
+            RotateMac.exe.sha256
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: RotateMac
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum --check RotateMac.exe.sha256
+          gh release create "$GITHUB_REF_NAME" RotateMac.exe RotateMac.exe.sha256 --verify-tag --title "RotateMac $GITHUB_REF_NAME" --generate-notes
